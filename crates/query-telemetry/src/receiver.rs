@@ -96,6 +96,7 @@ struct Receiver {
     usage_healthy: Arc<AtomicBool>,
     pg_usage_healthy: Arc<AtomicBool>,
     inserted: Arc<AtomicU64>,
+    dropped: Arc<AtomicU64>,
 }
 
 impl Receiver {
@@ -119,6 +120,23 @@ struct ClickHouse {
     /// every replica; see [`ClickHouse::create_table`].
     cluster: Option<String>,
 }
+
+/// Whether a failed insert can succeed if the same batch is tried again.
+#[derive(Debug)]
+enum InsertError {
+    Retryable(String),
+    Permanent(String),
+}
+
+impl std::fmt::Display for InsertError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Retryable(message) | Self::Permanent(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for InsertError {}
 
 impl ClickHouse {
     fn from_env() -> Result<Self, Error> {
@@ -156,7 +174,7 @@ impl ClickHouse {
         })
     }
 
-    async fn request(&self, query: &str, body: String) -> Result<(), Error> {
+    async fn request(&self, query: &str, body: String) -> Result<(), InsertError> {
         let response = self
             .client
             .post(self.url.clone())
@@ -173,16 +191,28 @@ impl ClickHouse {
             .body(body)
             .send()
             .await
-            .map_err(|error| error.without_url())?;
+            .map_err(|error| InsertError::Retryable(error.without_url().to_string()))?;
         if !response.status().is_success() {
-            return Err(format!("ClickHouse returned HTTP {}", response.status()).into());
+            let status = response.status();
+            let message = format!("ClickHouse returned HTTP {status}");
+            return Err(if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                InsertError::Retryable(message)
+            } else {
+                InsertError::Permanent(message)
+            });
         }
         // A successful INSERT/DDL has an empty body. Check it too: an HTTP 200
         // alone is not proof of success with ClickHouse's streaming HTTP API.
         let mut response = response;
-        while let Some(chunk) = response.chunk().await.map_err(|error| error.without_url())? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| InsertError::Retryable(error.without_url().to_string()))?
+        {
             if chunk.iter().any(|byte| !byte.is_ascii_whitespace()) {
-                return Err("ClickHouse returned an unexpected INSERT/DDL response".into());
+                return Err(InsertError::Permanent(
+                    "ClickHouse returned an unexpected INSERT/DDL response".to_string(),
+                ));
             }
         }
         Ok(())
@@ -192,7 +222,8 @@ impl ClickHouse {
     async fn initialize(&self) -> Result<(), Error> {
         self.request(&self.create_table::<QueryFailureEvent>(), String::new()).await?;
         self.request(&self.create_table::<UsageReport>(), String::new()).await?;
-        self.request(&self.create_table::<PgUsageReport>(), String::new()).await
+        self.request(&self.create_table::<PgUsageReport>(), String::new()).await?;
+        Ok(())
     }
 
     /// On a cluster, the table is created `ON CLUSTER` with the replicated
@@ -210,13 +241,17 @@ impl ClickHouse {
             .replacen("ENGINE = ReplacingMergeTree", "ENGINE = ReplicatedReplacingMergeTree", 1)
     }
 
-    async fn insert<T: Row>(&self, rows: &[T]) -> Result<(), Error> {
+    async fn insert<T: Row>(&self, rows: &[T]) -> Result<(), InsertError> {
         let mut body = String::new();
         for row in rows {
-            body.push_str(&serde_json::to_string(&row.row()?)?);
+            let value = row.row().map_err(|error| InsertError::Permanent(error.to_string()))?;
+            let encoded =
+                serde_json::to_string(&value).map_err(|error| InsertError::Permanent(error.to_string()))?;
+            body.push_str(&encoded);
             body.push('\n');
         }
-        self.request(&format!("INSERT INTO {} FORMAT JSONEachRow", T::TABLE), body).await
+        self.request(&format!("INSERT INTO {} FORMAT JSONEachRow", T::TABLE), body)
+            .await
     }
 }
 
@@ -254,6 +289,7 @@ async fn receive_pg_usage(State(state): State<Arc<Receiver>>, Json(report): Json
 
 async fn health(State(state): State<Arc<Receiver>>) -> Json<serde_json::Value> {
     let inserted = state.inserted.load(Ordering::Relaxed);
+    let dropped = state.dropped.load(Ordering::Relaxed);
     let failures_healthy = state.failures_healthy.load(Ordering::Relaxed);
     let usage_healthy = state.usage_healthy.load(Ordering::Relaxed);
     let pg_usage_healthy = state.pg_usage_healthy.load(Ordering::Relaxed);
@@ -261,8 +297,12 @@ async fn health(State(state): State<Arc<Receiver>>) -> Json<serde_json::Value> {
     Json(json!({"queued": queued(state.failures.capacity(), state.failures.max_capacity())
             + queued(state.usage.capacity(), state.usage.max_capacity())
             + queued(state.pg_usage.capacity(), state.pg_usage.max_capacity()),
-        "pending": state.accepted.load(Ordering::Relaxed).saturating_sub(inserted),
-        "inserted": inserted, "clickhouse_healthy": failures_healthy && usage_healthy && pg_usage_healthy,
+        "pending": state
+            .accepted
+            .load(Ordering::Relaxed)
+            .saturating_sub(inserted.saturating_add(dropped)),
+        "inserted": inserted, "dropped": dropped,
+        "clickhouse_healthy": failures_healthy && usage_healthy && pg_usage_healthy,
         "clickhouse_healthy_by_table": {"query_failures": failures_healthy, "usage_reports": usage_healthy,
             "pg_usage_reports": pg_usage_healthy}}))
 }
@@ -281,12 +321,31 @@ async fn ready(State(state): State<Arc<Receiver>>) -> StatusCode {
     }
 }
 
-async fn flush<T: Row>(clickhouse: &ClickHouse, batch: &mut Vec<T>, healthy: &AtomicBool, inserted: &AtomicU64) {
+async fn flush<T: Row>(
+    clickhouse: &ClickHouse,
+    batch: &mut Vec<T>,
+    healthy: &AtomicBool,
+    inserted: &AtomicU64,
+    dropped: &AtomicU64,
+    stop: &mut watch::Receiver<bool>,
+) {
     if batch.is_empty() {
         return;
     }
     let mut delay = Duration::from_secs(1);
+    let mut attempted = false;
     loop {
+        if attempted && *stop.borrow() {
+            eprintln!(
+                "query telemetry: dropping {} {} rows during shutdown before retry",
+                batch.len(),
+                T::NAME,
+            );
+            dropped.fetch_add(batch.len() as u64, Ordering::Relaxed);
+            batch.clear();
+            return;
+        }
+        attempted = true;
         match clickhouse.insert(batch).await {
             Ok(()) => {
                 healthy.store(true, Ordering::Relaxed);
@@ -294,14 +353,48 @@ async fn flush<T: Row>(clickhouse: &ClickHouse, batch: &mut Vec<T>, healthy: &At
                 batch.clear();
                 return;
             }
-            Err(error) => {
+            Err(InsertError::Permanent(error)) => {
                 healthy.store(false, Ordering::Relaxed);
                 eprintln!(
-                    "query telemetry: {} batch insert failed ({error:?}); retaining {} rows for retry",
+                    "query telemetry: dropping {} {} rows after permanent batch insert failure: {error}",
+                    batch.len(),
+                    T::NAME,
+                );
+                dropped.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                batch.clear();
+                return;
+            }
+            Err(InsertError::Retryable(error)) => {
+                healthy.store(false, Ordering::Relaxed);
+                if *stop.borrow() {
+                    eprintln!(
+                        "query telemetry: dropping {} {} rows during shutdown after retryable batch insert failure: {error}",
+                        batch.len(),
+                        T::NAME,
+                    );
+                    dropped.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    batch.clear();
+                    return;
+                }
+                eprintln!(
+                    "query telemetry: {} batch insert failed ({error}); retaining {} rows for retry",
                     T::NAME,
                     batch.len()
                 );
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => {
+                        eprintln!(
+                            "query telemetry: dropping {} {} rows during shutdown while waiting to retry",
+                            batch.len(),
+                            T::NAME,
+                        );
+                        dropped.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                        batch.clear();
+                        return;
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
                 delay = (delay * 2).min(Duration::from_secs(10));
             }
         }
@@ -313,6 +406,7 @@ struct WorkerConfig {
     interval: Duration,
     healthy: Arc<AtomicBool>,
     inserted: Arc<AtomicU64>,
+    dropped: Arc<AtomicU64>,
 }
 
 async fn worker<T: Row>(
@@ -326,19 +420,27 @@ async fn worker<T: Row>(
         interval,
         healthy,
         inserted,
+        dropped,
     } = config;
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut batch = Vec::with_capacity(batch_size);
     loop {
+        if *stop.borrow() {
+            receiver.close();
+            break;
+        }
+        let mut flush_stop = stop.clone();
         tokio::select! {
             biased;
             _ = stop.changed() => { receiver.close(); break; }
-            _ = tick.tick() => flush(&clickhouse, &mut batch, &healthy, &inserted).await,
+            _ = tick.tick() => flush(&clickhouse, &mut batch, &healthy, &inserted, &dropped, &mut flush_stop).await,
             row = receiver.recv() => match row {
                 Some(row) => {
                     batch.push(row);
-                    if batch.len() >= batch_size { flush(&clickhouse, &mut batch, &healthy, &inserted).await; }
+                    if batch.len() >= batch_size {
+                        flush(&clickhouse, &mut batch, &healthy, &inserted, &dropped, &mut flush_stop).await;
+                    }
                 }
                 None => break,
             }
@@ -347,10 +449,12 @@ async fn worker<T: Row>(
     while let Some(row) = receiver.recv().await {
         batch.push(row);
         if batch.len() >= batch_size {
-            flush(&clickhouse, &mut batch, &healthy, &inserted).await;
+            let mut flush_stop = stop.clone();
+            flush(&clickhouse, &mut batch, &healthy, &inserted, &dropped, &mut flush_stop).await;
         }
     }
-    flush(&clickhouse, &mut batch, &healthy, &inserted).await;
+    let mut flush_stop = stop.clone();
+    flush(&clickhouse, &mut batch, &healthy, &inserted, &dropped, &mut flush_stop).await;
 }
 
 fn positive(name: &str, default: usize, max: usize) -> Result<usize, Error> {
@@ -410,6 +514,7 @@ async fn main() -> Result<(), Error> {
     let (pg_usage, pg_usage_receiver) = mpsc::channel(capacity);
     let (stop, stopping) = watch::channel(false);
     let inserted = Arc::new(AtomicU64::new(0));
+    let dropped = Arc::new(AtomicU64::new(0));
     let state = Arc::new(Receiver {
         failures,
         usage,
@@ -420,12 +525,14 @@ async fn main() -> Result<(), Error> {
         usage_healthy: Arc::new(AtomicBool::new(true)),
         pg_usage_healthy: Arc::new(AtomicBool::new(true)),
         inserted: inserted.clone(),
+        dropped: dropped.clone(),
     });
     let config = |healthy| WorkerConfig {
         batch_size,
         interval,
         healthy,
         inserted: inserted.clone(),
+        dropped: dropped.clone(),
     };
     let mut failure_task = tokio::spawn(worker(
         clickhouse.clone(),
@@ -480,4 +587,154 @@ async fn main() -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+        time::Duration,
+    };
+
+    struct TestRow;
+
+    impl Row for TestRow {
+        const TABLE: &'static str = "test_rows";
+        const NAME: &'static str = "test row";
+        const SCHEMA: &'static str = "";
+
+        fn row(&self) -> Result<serde_json::Value, Error> {
+            Ok(json!({"value": 1}))
+        }
+    }
+
+    fn mock_clickhouse(statuses: Vec<u16>) -> (ClickHouse, thread::JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ClickHouse");
+        let address = listener.local_addr().expect("mock address");
+        let task = thread::spawn(move || {
+            let mut requests = 0;
+            for status in statuses {
+                let (mut stream, _) = listener.accept().expect("accept ClickHouse request");
+                requests += 1;
+                let mut request = Vec::new();
+                let mut chunk = [0; 4096];
+                loop {
+                    let read = stream.read(&mut chunk).expect("read ClickHouse request");
+                    assert_ne!(read, 0, "client closed before sending its request");
+                    request.extend_from_slice(&chunk[..read]);
+                    let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + content_length {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .expect("write mock response");
+            }
+            requests
+        });
+        let client = ClickHouse {
+            client: Client::new(),
+            url: Url::parse(&format!("http://{address}")).expect("mock URL"),
+            database: "default".to_string(),
+            cluster: None,
+        };
+        (client, task)
+    }
+
+    async fn flush_result(
+        clickhouse: ClickHouse,
+        stop: watch::Receiver<bool>,
+    ) -> (usize, u64, u64, bool) {
+        let mut batch = vec![TestRow];
+        let healthy = AtomicBool::new(true);
+        let inserted = AtomicU64::new(0);
+        let dropped = AtomicU64::new(0);
+        let mut stop = stop;
+        flush(&clickhouse, &mut batch, &healthy, &inserted, &dropped, &mut stop).await;
+        (
+            batch.len(),
+            inserted.load(Ordering::Relaxed),
+            dropped.load(Ordering::Relaxed),
+            healthy.load(Ordering::Relaxed),
+        )
+    }
+
+    #[tokio::test]
+    async fn permanent_error_drops_batch_and_later_batch_succeeds() {
+        let (clickhouse, server) = mock_clickhouse(vec![400, 200]);
+        let (_stop_tx, stop) = watch::channel(false);
+        let mut stop = stop;
+        let mut batch = vec![TestRow];
+        let healthy = AtomicBool::new(true);
+        let inserted = AtomicU64::new(0);
+        let dropped = AtomicU64::new(0);
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            flush(&clickhouse, &mut batch, &healthy, &inserted, &dropped, &mut stop),
+        )
+        .await
+        .expect("permanent errors must not retry");
+        assert!(batch.is_empty());
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert!(!healthy.load(Ordering::Relaxed));
+
+        batch.push(TestRow);
+        flush(&clickhouse, &mut batch, &healthy, &inserted, &dropped, &mut stop).await;
+        assert!(batch.is_empty());
+        assert_eq!(inserted.load(Ordering::Relaxed), 1);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert!(healthy.load(Ordering::Relaxed));
+        assert_eq!(server.join().expect("mock server"), 2);
+    }
+
+    #[tokio::test]
+    async fn transient_clickhouse_error_retries_and_succeeds() {
+        let (clickhouse, server) = mock_clickhouse(vec![429, 503, 200]);
+        let (_stop_tx, stop) = watch::channel(false);
+
+        let result = tokio::time::timeout(Duration::from_secs(4), flush_result(clickhouse, stop))
+            .await
+            .expect("transient retry should finish");
+
+        assert_eq!(result, (0, 1, 0, true));
+        assert_eq!(server.join().expect("mock server"), 3);
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_retry_backoff_and_counts_dropped_rows() {
+        let (clickhouse, server) = mock_clickhouse(vec![503]);
+        let (stop_tx, stop) = watch::channel(false);
+        let task = tokio::spawn(flush_result(clickhouse, stop));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop_tx.send(true).expect("send shutdown");
+
+        let result = tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("shutdown should interrupt the one-second backoff")
+            .expect("flush task");
+        assert_eq!(result, (0, 0, 1, false));
+        assert_eq!(server.join().expect("mock server"), 1);
+    }
 }
